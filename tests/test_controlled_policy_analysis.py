@@ -758,3 +758,74 @@ def test_incomplete_homepage_read_has_no_json_output(capsys, headers, body):
     discover.assert_not_called()
     assert opener.open.call_count == 1
     assert capsys.readouterr().out == ""
+
+
+
+def test_unrepresented_recipient_rule_matches_accounted_for():
+    from policy_analyzer import PolicyAnalyzer
+
+    analyzer = PolicyAnalyzer()
+    for count in (0, 1, 3, 4, 10):
+        text = "😀 café 漢字. " + " ".join(
+            ["We share personal information with " + "x" * 500 + "."] * count
+        )
+        destinations = analyzer.detect_data_destinations(text)
+        assert destinations["recipients"] == []
+        evidence = analyzer.extract_data_destination_passages(text, destinations)
+        held = evidence["unrepresented_recipient_matches"]
+        assert held["count"] == count
+        assert len(held["samples"]) == min(count, 3)
+        assert held["omitted_sample_count"] == max(0, count - 3)
+        assert evidence["coverage"] == ("incomplete" if count else "all_rule_matches")
+        assert evidence["coverage_scope"] == "detected_rules_only_not_semantic_completeness"
+        for sample in held["samples"]:
+            assert sample["reason"] == "recipient_length_filter"
+            assert sample["review_status"] == "human_review_required"
+            assert sample["excerpt"] == text[sample["excerpt_start"]:sample["excerpt_end"]]
+            assert len(sample["excerpt"]) <= 320
+            assert sample["excerpt_truncated"] is True
+            assert sample["excerpt_end"] < sample["match_end"] <= len(text)
+        assert evidence == analyzer.extract_data_destination_passages(text, destinations)
+
+
+def test_recipient_output_limit_retains_unrepresented_accounting():
+    from policy_analyzer import PolicyAnalyzer
+
+    analyzer = PolicyAnalyzer()
+    text = " ".join(
+        f"We share personal information with provider number {i:02d}." for i in range(20)
+    )
+    destinations = analyzer.detect_data_destinations(text)
+    assert len(destinations["recipients"]) == 15
+    evidence = analyzer.extract_data_destination_passages(text, destinations)
+    held = evidence["unrepresented_recipient_matches"]
+    assert held["count"] == 5
+    assert len(held["samples"]) == 3
+    assert held["omitted_sample_count"] == 2
+    assert evidence["coverage"] == "incomplete"
+    assert all(sample["reason"] == "recipient_not_in_output" for sample in held["samples"])
+
+
+def test_destination_accounting_propagates_through_controlled_analyzer():
+    policy = "<p>We share personal information with " + "x" * 500 + ".</p>"
+    fetcher = FakeResourceFetcher({
+        "https://example.com": {
+            "text": '<a href="/privacy">Privacy Policy</a>',
+            "final_url": "https://example.com",
+        },
+        "https://example.com/privacy": {
+            "text": policy,
+            "final_url": "https://example.com/privacy",
+        },
+    })
+    document = ControlledPolicyAnalyzer(resource_fetcher=fetcher).analyze_site(
+        "https://example.com"
+    )["documents"][0]
+    evidence = document["data_destination_passages"]
+    assert document["status"] == "analysed"
+    assert evidence["source_url"] == "https://example.com/privacy"
+    assert evidence["coverage"] == "incomplete"
+    assert evidence["unrepresented_recipient_matches"]["count"] == 1
+    sample = evidence["unrepresented_recipient_matches"]["samples"][0]
+    visible = DocumentScanner().scan_html_content(policy)
+    assert sample["excerpt"] == visible[sample["excerpt_start"]:sample["excerpt_end"]]
