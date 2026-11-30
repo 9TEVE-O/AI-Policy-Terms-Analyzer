@@ -640,13 +640,44 @@ class PolicyAnalyzer:
                     "excerpt": text[start:end],
                     "review_status": "human_review_required",
                 })
+        # Account for recipient rule matches excluded from the output list.
+        # Keep the extraction contract unchanged; unrepresented candidates need review.
+        represented = set(destinations.get("recipients", []))
+        unrepresented_count = 0
+        unrepresented_samples = []
+        for pattern in self._sharing_res:
+            for match in pattern.finditer(text):
+                snippet = match.group(1).strip() if match.lastindex else ""
+                if snippet in represented:
+                    continue
+                unrepresented_count += 1
+                if len(unrepresented_samples) < 3:
+                    start = match.start()
+                    end = min(len(text), match.end(), start + 320)
+                    unrepresented_samples.append({
+                        "reason": "recipient_length_filter" if not 5 < len(snippet) < 80
+                                  else "recipient_not_in_output",
+                        "match_start": match.start(),
+                        "match_end": match.end(),
+                        "excerpt_start": start,
+                        "excerpt_end": end,
+                        "excerpt": text[start:end],
+                        "excerpt_truncated": end < match.end(),
+                        "review_status": "human_review_required",
+                    })
         return {
             "text_basis": "visible_text_supplied_to_analyzer",
             "passages": passages,
             "unmatched_findings": unmatched,
+            "unrepresented_recipient_matches": {
+                "count": unrepresented_count,
+                "samples": unrepresented_samples,
+                "omitted_sample_count": unrepresented_count - len(unrepresented_samples),
+            },
+            "coverage_scope": "detected_rules_only_not_semantic_completeness",
             "omitted_occurrences": omitted_occurrences,
             "coverage": (
-                "incomplete" if unmatched else
+                "incomplete" if unmatched or unrepresented_count else
                 "bounded" if omitted_occurrences else "all_rule_matches"
             ),
             "other_analysis_fields": "not_mapped",
